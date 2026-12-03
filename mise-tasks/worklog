@@ -1,0 +1,474 @@
+#!/usr/bin/env bash
+#MISE description="Log a working day: manual entries, or one commit per work commit"
+#MISE alias="wl"
+#
+# worklog keeps a dated, public log of what you work on. Manual entries carry a
+# short description; `harvest` turns your own commits into entries without
+# publishing anything about the work itself.
+set -euo pipefail
+
+# ---- configuration -----------------------------------------------------------
+WORKLOG_OWNER="${WORKLOG_OWNER:-kennysliding}"
+WORKLOG_REPO_NAME="${WORKLOG_REPO_NAME:-worklog}"
+WORKLOG_REPO_DIR="${WORKLOG_REPO_DIR:-$HOME/Untitled/kennysliding/worklog}"
+WORKLOG_BRANCH="${WORKLOG_BRANCH:-main}"
+
+# Identity on the commits: the account's noreply address, so entries count on
+# the contribution graph without exposing a real email.
+WORKLOG_NAME="${WORKLOG_NAME:-Kenny Chiu}"
+WORKLOG_EMAIL="${WORKLOG_EMAIL:-45654846+kennysliding@users.noreply.github.com}"
+
+# Credentials, used only by `init` and by pushes.
+WORKLOG_SSH_KEY="${WORKLOG_SSH_KEY:-$HOME/.ssh/kennysliding}"
+WORKLOG_GH_CONFIG_DIR="${WORKLOG_GH_CONFIG_DIR:-$HOME/.config/gh-kennysliding}"
+
+# Harvest: where to look, whose commits count, which refs, what to publish.
+WORKLOG_ROOT="${WORKLOG_ROOT:-$HOME/Code}"
+WORKLOG_SOURCE_EMAIL="${WORKLOG_SOURCE_EMAIL:-$(git config --get user.email 2>/dev/null || true)}"
+WORKLOG_SOURCE_REFS="${WORKLOG_SOURCE_REFS:-all}"        # all | heads | default
+WORKLOG_SOURCE_FORMAT="${WORKLOG_SOURCE_FORMAT:-hashed}" # hashed | sha | repo+sha
+WORKLOG_STATE_DIR="${WORKLOG_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/worklog}"
+WORKLOG_BULK_LIMIT="${WORKLOG_BULK_LIMIT:-25}"
+
+WORKLOG_EDITOR="${VISUAL:-${EDITOR:-vi}}"
+ENTRIES="entries"
+# Commit signing is opt-in: this machine sets commit.gpgsign globally with no key.
+WORKLOG_SIGN="${WORKLOG_SIGN:-0}"
+
+# ---- helpers -----------------------------------------------------------------
+die() { printf 'worklog: %s\n' "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+worklog — append a dated entry to the public worklog repo and push it.
+
+  worklog                                   open $EDITOR for today's entry
+  worklog add --title "…" "bullet" …        non-interactive entry
+  worklog add --date YYYY-MM-DD "bullet"    backfill a day by hand
+  worklog add --no-push "bullet"            commit locally, push later
+  worklog harvest [--date D | --since D]    one entry per work commit
+                  [--refs all|heads|default] [--dry-run] [--yes]
+  worklog push                              push local commits
+  worklog status                            repo state and pending commits
+  worklog repos                             local hash -> repo name map
+  worklog init                              create and scaffold the repo
+EOF
+}
+
+git_wl() {
+  local signing=(-c commit.gpgsign=false)
+  [ "$WORKLOG_SIGN" = "1" ] &&
+    signing=(-c commit.gpgsign=true -c gpg.format=ssh -c "user.signingkey=$WORKLOG_SSH_KEY.pub")
+  git -C "$WORKLOG_REPO_DIR" -c "user.name=$WORKLOG_NAME" -c "user.email=$WORKLOG_EMAIL" \
+    "${signing[@]}" "$@"
+}
+
+require_repo() {
+  [ -d "$WORKLOG_REPO_DIR/.git" ] ||
+    die "no worklog repo at $WORKLOG_REPO_DIR — run: worklog init"
+}
+
+# Refuse to push anywhere but the configured repo. Guards against a stray remote
+# pointing at another account.
+assert_remote() {
+  local url
+  url="$(git -C "$WORKLOG_REPO_DIR" remote get-url origin 2>/dev/null || true)"
+  [ -n "$url" ] || die "no 'origin' remote in $WORKLOG_REPO_DIR"
+  case "$url" in
+    *"github.com:$WORKLOG_OWNER/$WORKLOG_REPO_NAME"*) ;;
+    *"github.com/$WORKLOG_OWNER/$WORKLOG_REPO_NAME"*) ;;
+    *) die "origin is '$url', expected github.com/$WORKLOG_OWNER/$WORKLOG_REPO_NAME" ;;
+  esac
+}
+
+push() {
+  require_repo
+  assert_remote
+  if git -C "$WORKLOG_REPO_DIR" rev-parse --verify -q "refs/remotes/origin/$WORKLOG_BRANCH" >/dev/null; then
+    [ -n "$(git -C "$WORKLOG_REPO_DIR" log "origin/$WORKLOG_BRANCH"..HEAD 2>/dev/null)" ] ||
+      { note "nothing to push"; return 0; }
+  fi
+  GIT_SSH_COMMAND="ssh -i $WORKLOG_SSH_KEY -o IdentitiesOnly=yes -o BatchMode=yes" \
+    git -C "$WORKLOG_REPO_DIR" push -q -u origin "HEAD:$WORKLOG_BRANCH" ||
+    die "push failed (commits kept locally; rerun 'worklog push')"
+  note "pushed to github.com/$WORKLOG_OWNER/$WORKLOG_REPO_NAME"
+}
+
+month_name() {
+  local m
+  case "${1:5:2}" in
+    01) m=January ;; 02) m=February ;; 03) m=March ;; 04) m=April ;;
+    05) m=May ;; 06) m=June ;; 07) m=July ;; 08) m=August ;;
+    09) m=September ;; 10) m=October ;; 11) m=November ;; 12) m=December ;;
+    *) printf '%s' "${1:0:7}"; return ;;
+  esac
+  printf '%s %s' "$m" "${1:0:4}"
+}
+
+to_epoch() {
+  date -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s 2>/dev/null || date -d "$1" +%s
+}
+
+epoch_to() { date -r "$1" "$2" 2>/dev/null || date -d "@$1" "$2"; }
+
+entry_file() {
+  printf '%s/%s/%s.md' "$WORKLOG_REPO_DIR" "$ENTRIES" "${1:0:7}"
+}
+
+# Append bullet lines under the date's section, creating heading or file.
+append_entry() {
+  local date="$1" file="$2"
+  shift 2
+  if [ ! -f "$file" ]; then
+    mkdir -p "$(dirname "$file")"
+    printf '# Worklog — %s\n' "$(month_name "$date")" >"$file"
+  fi
+  if grep -Fxq -- "## $date" "$file"; then
+    printf '%s\n' "$@" >>"$file"
+  else
+    printf '\n## %s\n\n' "$date" >>"$file"
+    printf '%s\n' "$@" >>"$file"
+  fi
+}
+
+# ---- add ---------------------------------------------------------------------
+parse_input() {
+  local line
+  while IFS= read -r line; do
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in
+      ''|'#'*|'-') continue ;;
+      title:*|Title:*) TITLE="$(printf '%s' "${line#*:}" | sed 's/^ *//')" ;;
+      *) BULLETS+=("$line") ;;
+    esac
+  done
+}
+
+read_from_editor() {
+  local tmp
+  tmp="$(mktemp -t worklog.XXXXXX)"
+  cat >"$tmp" <<EOF
+# Worklog — $DATE
+# One bullet per line; lines starting with '#' are ignored.
+# "title: …" sets the commit subject.
+# Keep it vague and public-safe: the kind of work, not client names or internals.
+- 
+EOF
+  ${WORKLOG_EDITOR} "$tmp" || { rm -f "$tmp"; die "editor exited non-zero"; }
+  cat "$tmp"
+  rm -f "$tmp"
+}
+
+cmd_add() {
+  local do_push=1 force_edit=0 date_arg="" positional=()
+  TITLE=""
+  BULLETS=()
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --date) date_arg="${2:?--date needs a value}"; shift 2 ;;
+      --title) TITLE="${2:?--title needs a value}"; shift 2 ;;
+      --no-push) do_push=0; shift ;;
+      --edit) force_edit=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      --) shift; positional+=("$@"); break ;;
+      '- '*) positional+=("$1"); shift ;;
+      -*) die "unknown option: $1 (use -- before text starting with '-')" ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+
+  DATE="${date_arg:-$(date +%Y-%m-%d)}"
+  [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "bad date: $DATE (want YYYY-MM-DD)"
+  require_repo
+
+  if [ ${#positional[@]} -gt 0 ]; then
+    local b
+    for b in "${positional[@]}"; do
+      case "$b" in -*) BULLETS+=("$b") ;; *) BULLETS+=("- $b") ;; esac
+    done
+  elif [ "$force_edit" -eq 1 ] || [ -t 0 ]; then
+    parse_input < <(read_from_editor)
+  else
+    parse_input
+  fi
+  [ ${#BULLETS[@]} -gt 0 ] || die "no entries given (empty or all comments)"
+
+  local i
+  for i in "${!BULLETS[@]}"; do
+    case "${BULLETS[$i]}" in -*) ;; *) BULLETS[$i]="- ${BULLETS[$i]}" ;; esac
+  done
+
+  local file new_lines=() line
+  file="$(entry_file "$DATE")"
+  for line in "${BULLETS[@]}"; do
+    grep -Fxq -- "$line" "$file" 2>/dev/null || new_lines+=("$line")
+  done
+  if [ ${#new_lines[@]} -eq 0 ]; then
+    note "nothing new to add for $DATE"
+    [ "$do_push" -eq 1 ] && push
+    return 0
+  fi
+
+  append_entry "$DATE" "$file" "${new_lines[@]}"
+
+  [ -n "$TITLE" ] || TITLE="$(printf '%s' "${new_lines[0]}" | sed 's/^- //' | cut -c1-68)"
+  local subject="$DATE: $TITLE"
+  [ ${#subject} -le 72 ] || subject="$(printf '%s' "$subject" | cut -c1-69)..."
+
+  # Backfilled days must carry their own date so the square lands correctly.
+  local when
+  if [ "$DATE" = "$(date +%Y-%m-%d)" ]; then when="$(date -R)"; else when="$DATE 12:00:00"; fi
+
+  git_wl add "${file#"$WORKLOG_REPO_DIR"/}"
+  GIT_AUTHOR_DATE="$when" GIT_COMMITTER_DATE="$when" \
+    git_wl commit -q -m "$subject" -m "$(printf '%s\n' "${new_lines[@]}")"
+  note "committed: $subject"
+  [ "$do_push" -eq 1 ] && push
+  return 0
+}
+
+# ---- harvest -----------------------------------------------------------------
+default_branch() {
+  local dir="$1" b c
+  b="$(git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null |
+    sed 's|^origin/||')"
+  if [ -z "$b" ]; then
+    for c in main master develop; do
+      if git -C "$dir" rev-parse --verify -q "refs/heads/$c" >/dev/null 2>&1; then
+        b="$c"
+        break
+      fi
+    done
+  fi
+  printf '%s' "$b"
+}
+
+repo_hash() { printf '%s' "$1" | git hash-object --stdin | cut -c1-12; }
+
+# Local, never published: hash -> repo name, so entries stay decodable.
+record_repo_map() {
+  local map="$WORKLOG_STATE_DIR/repo-map.tsv" hash
+  hash="$(repo_hash "$1")"
+  mkdir -p "$WORKLOG_STATE_DIR"
+  [ -f "$map" ] || printf '# hash\trepo\n' >"$map"
+  grep -q "^$hash$(printf '\t')" "$map" 2>/dev/null ||
+    printf '%s\t%s\n' "$hash" "$1" >>"$map"
+}
+
+source_key() {
+  case "$WORKLOG_SOURCE_FORMAT" in
+    sha) printf '%s' "$2" ;;
+    hashed) printf '%s@%s' "$(repo_hash "$1")" "$2" ;;
+    *) printf '%s@%s' "$1" "$2" ;;
+  esac
+}
+
+published_keys() {
+  git -C "$WORKLOG_REPO_DIR" log --all --format='%B' 2>/dev/null |
+    sed -n 's/^Source: //p' | sort -u
+}
+
+# Match any supported key shape, so changing the format does not re-publish.
+already_published() {
+  local repo="$1" sha="$2" seen="$3"
+  { printf '%s@%s\n' "$repo" "$sha"
+    printf '%s@%s\n' "$(repo_hash "$repo")" "$sha"
+    printf '%s\n' "$sha"
+  } | grep -Fxf "$seen" - >/dev/null 2>&1
+}
+
+cmd_harvest() {
+  local date_arg="" since="" dry=0 do_push=1 assume_yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --date) date_arg="${2:?--date needs a value}"; shift 2 ;;
+      --since) since="${2:?--since needs a value}"; shift 2 ;;
+      --root) WORKLOG_ROOT="${2:?--root needs a value}"; shift 2 ;;
+      --refs) WORKLOG_SOURCE_REFS="${2:?--refs needs a value}"; shift 2 ;;
+      --email) WORKLOG_SOURCE_EMAIL="${2:?--email needs a value}"; shift 2 ;;
+      --dry-run) dry=1; shift ;;
+      --no-push) do_push=0; shift ;;
+      --yes) assume_yes=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option: $1" ;;
+      *) die "harvest takes no positional arguments (got: $1)" ;;
+    esac
+  done
+
+  local from until from_ts until_ts
+  if [ -n "$since" ]; then
+    [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "bad --since: $since"
+    from="$since 00:00:00"
+    until="$(date +%Y-%m-%d) 23:59:59"
+    DATE="$since..today"
+  else
+    DATE="${date_arg:-$(date +%Y-%m-%d)}"
+    [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "bad date: $DATE (want YYYY-MM-DD)"
+    from="$DATE 00:00:00"
+    until="$DATE 23:59:59"
+  fi
+  from_ts="$(to_epoch "$from")" || die "cannot parse range start: $from"
+  until_ts="$(to_epoch "$until")" || die "cannot parse range end: $until"
+
+  [ -n "$WORKLOG_SOURCE_EMAIL" ] ||
+    die "no source email — set WORKLOG_SOURCE_EMAIL or configure git user.email"
+  [ -d "$WORKLOG_ROOT" ] || die "no source root: $WORKLOG_ROOT"
+  require_repo
+
+  local work raw pending seen sorted
+  work="$(mktemp -d -t worklog-harvest.XXXXXX)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$work'" RETURN
+  raw="$work/all"
+  pending="$work/pending"
+  seen="$work/seen"
+  sorted="$work/sorted"
+  : >"$raw"
+
+  local dir repo def="" out
+  local -a revs=()
+  for dir in "$WORKLOG_ROOT"/*/; do
+    [ -d "$dir/.git" ] || continue
+    repo="$(basename "$dir")"
+    case "$WORKLOG_SOURCE_REFS" in
+      heads) revs=(--branches) ;;
+      all) revs=(--all) ;;
+      default|main)
+        def="$(default_branch "$dir")"
+        if [ -z "$def" ]; then
+          note "skip $repo (no resolvable default branch)"
+          continue
+        fi
+        revs=("refs/heads/$def")
+        ;;
+      *) die "bad --refs value: $WORKLOG_SOURCE_REFS (want all|heads|default)" ;;
+    esac
+    out="$work/one"
+    # No --since/--until: git prunes traversal at the first older commit, which
+    # hides history behind a backdated or rebased tip. Filter on epoch instead.
+    git -C "$dir" log "${revs[@]}" --no-merges --author="$WORKLOG_SOURCE_EMAIL" \
+      --format="%ct%x1f%H%x1f%s" >"$out" 2>/dev/null || continue
+    while IFS=$'\x1f' read -r ts sha subj; do
+      [ "$ts" -ge "$from_ts" ] && [ "$ts" -le "$until_ts" ] || continue
+      case "$subj" in "Agent host session "*) continue ;; esac
+      printf '%s\x1f%s\x1f%s\n' "$ts" "$repo" "$sha"
+    done <"$out" >>"$raw"
+  done
+
+  if [ ! -s "$raw" ]; then
+    note "no commits by $WORKLOG_SOURCE_EMAIL in $DATE"
+    return 0
+  fi
+
+  sort -t$'\x1f' -k1,1n "$raw" >"$sorted"
+  published_keys >"$seen"
+
+  local ts repo2 sha key new=0 total=0
+  : >"$pending"
+  while IFS=$'\x1f' read -r ts repo2 sha; do
+    [ -n "$sha" ] || continue
+    total=$((total + 1))
+    already_published "$repo2" "$sha" "$seen" && continue
+    record_repo_map "$repo2"
+    printf '%s\x1f%s\x1f%s\n' "$ts" "$repo2" "$sha" >>"$pending"
+    new=$((new + 1))
+  done <"$sorted"
+
+  if [ "$new" -eq 0 ]; then
+    note "nothing new to publish for $DATE ($total source commit(s), all published)"
+    return 0
+  fi
+  if [ "$dry" -eq 0 ] && [ "$assume_yes" -eq 0 ] && [ "$new" -gt "$WORKLOG_BULK_LIMIT" ]; then
+    die "$new commits to create — above the $WORKLOG_BULK_LIMIT bulk limit. Preview with --dry-run, then rerun with --yes."
+  fi
+
+  local cdate hhmm file
+  while IFS=$'\x1f' read -r ts repo2 sha; do
+    key="$(source_key "$repo2" "$sha")"
+    cdate="$(epoch_to "$ts" +%Y-%m-%d)"
+    hhmm="$(epoch_to "$ts" +%H:%M)"
+    file="$(entry_file "$cdate")"
+
+    if [ "$dry" -eq 1 ]; then
+      printf 'would commit: %s: commit (%s)  [Source: %s]\n' "$cdate" "$hhmm" "$key"
+      continue
+    fi
+
+    append_entry "$cdate" "$file" "- commit ($hhmm)"
+    git_wl add "${file#"$WORKLOG_REPO_DIR"/}"
+    GIT_AUTHOR_DATE="$cdate $hhmm:00" GIT_COMMITTER_DATE="$cdate $hhmm:00" \
+      git_wl commit -q -m "$cdate: commit ($hhmm)" -m "Source: $key"
+    note "committed: $cdate: commit ($hhmm)"
+  done <"$pending"
+
+  [ "$dry" -eq 0 ] && [ "$do_push" -eq 1 ] && push
+  return 0
+}
+
+# ---- repo management ---------------------------------------------------------
+cmd_init() {
+  [ -d "$WORKLOG_REPO_DIR/.git" ] && die "already a git repo: $WORKLOG_REPO_DIR"
+  command -v gh >/dev/null || die "gh is required for init"
+
+  mkdir -p "$WORKLOG_REPO_DIR"
+  git -C "$WORKLOG_REPO_DIR" init -q -b "$WORKLOG_BRANCH"
+  GH_CONFIG_DIR="$WORKLOG_GH_CONFIG_DIR" gh repo create \
+    "$WORKLOG_OWNER/$WORKLOG_REPO_NAME" --public \
+    --description "A dated, deliberately vague log of what I work on." >/dev/null 2>&1 ||
+    note "repo create: already exists, continuing"
+
+  local url="git@github.com:$WORKLOG_OWNER/$WORKLOG_REPO_NAME.git"
+  if git -C "$WORKLOG_REPO_DIR" remote get-url origin >/dev/null 2>&1; then
+    git -C "$WORKLOG_REPO_DIR" remote set-url origin "$url"
+  else
+    git -C "$WORKLOG_REPO_DIR" remote add origin "$url"
+  fi
+
+  cat >"$WORKLOG_REPO_DIR/README.md" <<'EOF'
+# Worklog
+
+A short, dated log of what I work on — one entry per working day, generated by a
+small script.
+
+Entries are deliberately vague: the kind of work and the general area, never
+client names, internals, or file paths. This repo is public.
+EOF
+  mkdir -p "$WORKLOG_REPO_DIR/$ENTRIES"
+  printf '.DS_Store\n*.swp\n' >"$WORKLOG_REPO_DIR/.gitignore"
+
+  git_wl add -A
+  git_wl commit -q -m "chore: scaffold worklog" || true
+  push
+  note "initialised github.com/$WORKLOG_OWNER/$WORKLOG_REPO_NAME"
+}
+
+cmd_status() {
+  require_repo
+  printf 'repo:    %s\n' "$WORKLOG_REPO_DIR"
+  printf 'remote:  %s\n' "$(git -C "$WORKLOG_REPO_DIR" remote get-url origin)"
+  printf 'pending: %s commit(s)\n' \
+    "$(git -C "$WORKLOG_REPO_DIR" rev-list --count "origin/$WORKLOG_BRANCH"..HEAD 2>/dev/null || echo '?')"
+  git -C "$WORKLOG_REPO_DIR" log --oneline -5
+}
+
+cmd_repos() {
+  local map="$WORKLOG_STATE_DIR/repo-map.tsv"
+  [ -f "$map" ] || die "no repo map yet at $map (run harvest first)"
+  column -t -s $'\t' "$map" 2>/dev/null || cat "$map"
+}
+
+# ---- dispatch ----------------------------------------------------------------
+cmd="${1:-add}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  add) cmd_add "$@" ;;
+  harvest|h) cmd_harvest "$@" ;;
+  init) cmd_init ;;
+  push) push ;;
+  status) cmd_status ;;
+  repos) cmd_repos ;;
+  -h|--help|help) usage ;;
+  *) usage; die "unknown command: $cmd" ;;
+esac
