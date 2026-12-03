@@ -31,7 +31,7 @@ WORKLOG_STATE_DIR="${WORKLOG_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/wo
 WORKLOG_BULK_LIMIT="${WORKLOG_BULK_LIMIT:-25}"
 
 WORKLOG_EDITOR="${VISUAL:-${EDITOR:-vi}}"
-ENTRIES="entries"
+ENTRIES="entries-plb"
 # Commit signing is opt-in: this machine sets commit.gpgsign globally with no key.
 WORKLOG_SIGN="${WORKLOG_SIGN:-0}"
 
